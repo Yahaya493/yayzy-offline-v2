@@ -53,9 +53,7 @@ public class MainActivity extends Activity {
   private TextToSpeech tts;
   private boolean ttsReady = false;
   private boolean pendingWelcome = true;
-  private long lastWelcomeMs = 0L;
-
-  @SuppressWarnings("deprecation")
+  private long lastWelcomeMs = 0L;  @SuppressWarnings("deprecation")
   private void bindCellularIfUnvalidated() {
     try {
       ConnectivityManager cm = (ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
@@ -64,11 +62,43 @@ public class MainActivity extends Activity {
         Network active = cm.getActiveNetwork();
         if (active != null) {
           NetworkCapabilities ac = cm.getNetworkCapabilities(active);
-          if (ac != null && ac.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
-              && !ac.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
-            cm.bindProcessToNetwork(active);
+          if (ac != null) {
+            if (ac.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                && ac.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
+              cm.bindProcessToNetwork(null);
+              return;
+            }
+            if (ac.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
+                && !ac.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
+              cm.bindProcessToNetwork(active);
+              return;
+            }
+          }
+        }
+        Network bound = cm.getBoundNetworkForProcess();
+        if (bound != null) {
+          NetworkCapabilities bc = cm.getNetworkCapabilities(bound);
+          if (bc != null && bc.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
+              && !bc.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
             return;
           }
+        }
+        Network fallback = null;
+        for (Network n : cm.getAllNetworks()) {
+          NetworkCapabilities nc = cm.getNetworkCapabilities(n);
+          if (nc != null && nc.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
+              && !nc.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+              && nc.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
+            fallback = n;
+            if (!nc.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
+              cm.bindProcessToNetwork(n);
+              return;
+            }
+          }
+        }
+        if (active == null && fallback != null) {
+          cm.bindProcessToNetwork(fallback);
+          return;
         }
         cm.bindProcessToNetwork(null);
       } else {
@@ -428,42 +458,72 @@ public class MainActivity extends Activity {
     });
   }
 
+  private JSONObject doSingleHttpGet(String urlStr, String apiKey, String deviceId, int tm, Network net) {
+    JSONObject out = new JSONObject();
+    HttpURLConnection conn = null;
+    try {
+      URL u = new URL(urlStr);
+      conn = (HttpURLConnection) (net != null ? net.openConnection(u) : u.openConnection());
+      conn.setRequestMethod("GET");
+      conn.setInstanceFollowRedirects(true);
+      conn.setConnectTimeout(tm);
+      conn.setReadTimeout(tm);
+      if (apiKey != null && !apiKey.isEmpty()) conn.setRequestProperty("X-Api-Key", apiKey);
+      if (deviceId != null && !deviceId.isEmpty()) conn.setRequestProperty("Device-Id", deviceId);
+      conn.setRequestProperty("Accept", "application/json");
+      conn.setRequestProperty("Cache-Control", "no-cache");
+      conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36");
+      int code = conn.getResponseCode();
+      long srvDate = conn.getDate();
+      InputStream is = (code >= 200 && code < 400) ? conn.getInputStream() : conn.getErrorStream();
+      StringBuilder sb = new StringBuilder();
+      if (is != null) {
+        try (BufferedReader br = new BufferedReader(new InputStreamReader(is, StandardCharsets.UTF_8))) {
+          String line;
+          while ((line = br.readLine()) != null) sb.append(line);
+        }
+      }
+      out.put("ok", code >= 200 && code < 300);
+      out.put("status", code);
+      out.put("serverTime", srvDate);
+      out.put("body", sb.toString());
+    } catch (Exception e) {
+      try { out.put("ok", false); out.put("status", 0); out.put("error", String.valueOf(e.getMessage())); } catch (Exception ignored) {}
+    } finally {
+      if (conn != null) conn.disconnect();
+    }
+    return out;
+  }
+
   @JavascriptInterface
   public void httpGetAsync(final String reqId, final String urlStr, final String apiKey, final String deviceId, final int timeoutMs) {
     netPool.execute(() -> {
       bindCellularIfUnvalidated();
-      JSONObject out = new JSONObject();
-      HttpURLConnection conn = null;
       int tm = timeoutMs > 0 ? timeoutMs : 12000;
-      try {
-        conn = (HttpURLConnection) new URL(urlStr).openConnection();
-        conn.setRequestMethod("GET");
-        conn.setInstanceFollowRedirects(true);
-        conn.setConnectTimeout(tm);
-        conn.setReadTimeout(tm);
-        if (apiKey != null && !apiKey.isEmpty()) conn.setRequestProperty("X-Api-Key", apiKey);
-        if (deviceId != null && !deviceId.isEmpty()) conn.setRequestProperty("Device-Id", deviceId);
-        conn.setRequestProperty("Accept", "application/json");
-        conn.setRequestProperty("Cache-Control", "no-cache");
-        conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36");
-        int code = conn.getResponseCode();
-        long srvDate = conn.getDate();
-        InputStream is = (code >= 200 && code < 400) ? conn.getInputStream() : conn.getErrorStream();
-        StringBuilder sb = new StringBuilder();
-        if (is != null) {
-          try (BufferedReader br = new BufferedReader(new InputStreamReader(is, StandardCharsets.UTF_8))) {
-            String line;
-            while ((line = br.readLine()) != null) sb.append(line);
+      JSONObject out = doSingleHttpGet(urlStr, apiKey, deviceId, tm, null);
+      String b0 = out.optString("body", "").trim();
+      boolean validJson = b0.startsWith("{") || b0.startsWith("[");
+      if (!out.optBoolean("ok", false) || !validJson) {
+        try {
+          ConnectivityManager cm = (ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
+          if (cm != null) {
+            for (Network n : cm.getAllNetworks()) {
+              NetworkCapabilities nc = cm.getNetworkCapabilities(n);
+              if (nc != null && nc.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
+                  && !nc.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                JSONObject alt = doSingleHttpGet(urlStr, apiKey, deviceId, tm, n);
+                String b = alt.optString("body", "").trim();
+                if (alt.optBoolean("ok", false) && (b.startsWith("{") || b.startsWith("["))) {
+                  out = alt;
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    try { cm.bindProcessToNetwork(n); } catch (Exception ignored) {}
+                  }
+                  break;
+                }
+              }
+            }
           }
-        }
-        out.put("ok", code >= 200 && code < 300);
-        out.put("status", code);
-        out.put("serverTime", srvDate);
-        out.put("body", sb.toString());
-      } catch (Exception e) {
-        try { out.put("ok", false); out.put("status", 0); out.put("error", String.valueOf(e.getMessage())); } catch (Exception ignored) {}
-      } finally {
-        if (conn != null) conn.disconnect();
+        } catch (Exception ignored) {}
       }
       sendAsyncResult(reqId, out);
     });

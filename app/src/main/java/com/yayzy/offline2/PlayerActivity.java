@@ -96,14 +96,20 @@ public class PlayerActivity extends Activity {
       }
       mainHandler.postDelayed(this, 1000L);
     }
-  };
-
-  @SuppressWarnings("deprecation")
+  };  @SuppressWarnings("deprecation")
   private void bindCellularIfUnvalidated() {
     try {
       ConnectivityManager cm = (ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
       if (cm == null) return;
       if (android.os.Build.VERSION.SDK_INT >= 23) {
+        Network bound = cm.getBoundNetworkForProcess();
+        if (bound != null) {
+          NetworkCapabilities bc = cm.getNetworkCapabilities(bound);
+          if (bc != null && bc.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
+              && !bc.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+            return;
+          }
+        }
         Network active = cm.getActiveNetwork();
         if (active != null) {
           NetworkCapabilities ac = cm.getNetworkCapabilities(active);
@@ -113,7 +119,16 @@ public class PlayerActivity extends Activity {
             return;
           }
         }
-        cm.bindProcessToNetwork(null);
+        for (Network n : cm.getAllNetworks()) {
+          NetworkCapabilities nc = cm.getNetworkCapabilities(n);
+          if (nc != null && nc.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
+              && !nc.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+              && nc.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+              && !nc.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
+            cm.bindProcessToNetwork(n);
+            return;
+          }
+        }
       } else {
         for (Network n : cm.getAllNetworks()) {
           NetworkCapabilities nc = cm.getNetworkCapabilities(n);
@@ -123,7 +138,6 @@ public class PlayerActivity extends Activity {
             return;
           }
         }
-        ConnectivityManager.setProcessDefaultNetwork(null);
       }
     } catch (Exception ignored) {}
   }
